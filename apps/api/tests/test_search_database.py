@@ -23,6 +23,60 @@ async def dispose_database_pool_after_test():
 
 
 @pytest.mark.asyncio
+async def test_common_terms_respect_scope_and_preserve_parent_preview(monkeypatch):
+    from app.api.routes import search as search_route
+
+    principal = Principal(subject="owner", tenant_id="test", roles=frozenset(), claims={})
+    first, second = uuid.uuid4(), uuid.uuid4()
+    vector = [1.0] + [0.0] * 383
+
+    async def embed_query(_query):
+        return vector
+
+    monkeypatch.setattr(search_route.embeddings, "embed_query", embed_query)
+    async with SessionLocal() as db:
+        db.add_all([
+            Workspace(id=key, tenant_id=principal.tenant_id, user_id=principal.subject,
+                      name="Scope", source_mode="USER_DOCUMENTS")
+            for key in (first, second)
+        ])
+        await db.flush()
+        parent = "Таблица измерений " * 900
+        visible = uuid.uuid4()
+        for doc, workspace, enabled, status in (
+            (visible, first, True, "READY"),
+            (uuid.uuid4(), first, False, "READY"),
+            (uuid.uuid4(), first, True, "FAILED"),
+            (uuid.uuid4(), second, True, "READY"),
+        ):
+            db.add(Document(
+                id=doc, workspace_id=workspace, filename="metrics.pdf",
+                object_key=f"tests/{doc}/metrics.pdf", mime_type="application/pdf",
+                sha256=doc.hex * 2, status=status, search_enabled=enabled, source_type="UPLOAD",
+            ))
+            await db.flush()
+            body = "Common data ARCH-421 " * (1 if doc == visible else 5)
+            db.add(DocumentChunk(
+                document_id=doc, chunk_index=0, text=body, parent_text=parent,
+                normalized_text=normalize_exact_text(body), embedding=vector,
+                page_start=8, page_end=8, metadata_={"parent_page_start": 7, "parent_page_end": 9},
+                search_vector=text("to_tsvector('simple', 'common data')"),
+            ))
+        await db.flush()
+        for mode in ("lexical", "semantic", "dense", "hybrid"):
+            result = await search(
+                first, SearchRequest(query="Common data ARCH-421", mode=mode, rerank=False), db, principal,
+            )
+            assert [r.document_id for r in result.results] == [visible]
+            row = result.results[0]
+            assert row.parent_text == parent[:search_route.PARENT_PREVIEW_CHARS]
+            assert row.parent_text_truncated
+            assert (row.parent_page_start, row.parent_page_end) == (7, 9)
+            if mode in {"lexical", "hybrid"}:
+                assert row.lexical_rank == 1
+
+
+@pytest.mark.asyncio
 async def test_comparison_keeps_best_dense_passage_within_its_parent(monkeypatch):
     from app.api.routes import search as search_route
 

@@ -336,23 +336,11 @@ async def search(
                         || websearch_to_tsquery('simple', :lexical_query)
                     ) AS ts_query
             ),
-            eligible AS NOT MATERIALIZED (
+            -- Reuse the authorized document list across all ranking branches.
+            -- Keep the much larger chunk relation eligible for index scans.
+            visible_documents AS MATERIALIZED (
                 SELECT
-                    c.id,
-                    c.document_id,
-                    c.parent_chunk_id,
-                    c.chunk_index,
-                    c.text,
-                    c.parent_text,
-                    c.heading,
-                    c.heading_breadcrumb,
-                    c.page_start,
-                    c.page_end,
-                    c.metadata ->> 'parent_page_start' AS parent_page_start,
-                    c.metadata ->> 'parent_page_end' AS parent_page_end,
-                    c.embedding,
-                    c.search_vector,
-                    c.normalized_text,
+                    d.id AS visible_id,
                     d.filename,
                     d.source_url,
                     d.external_id AS source_page_id,
@@ -363,8 +351,7 @@ async def search(
                     END AS source_scope,
                     kb.name AS knowledge_base_name,
                     kbv.version AS knowledge_base_version
-                FROM document_chunks AS c
-                JOIN documents AS d ON d.id = c.document_id
+                FROM documents AS d
                 LEFT JOIN knowledge_base_versions AS kbv
                     ON kbv.id = d.knowledge_base_version_id
                 LEFT JOIN knowledge_bases AS kb
@@ -380,6 +367,26 @@ async def search(
                           AND kb.tenant_id = :tenant_id
                       )
                   )
+            ),
+            eligible AS NOT MATERIALIZED (
+                SELECT
+                    c.id,
+                    c.document_id,
+                    c.parent_chunk_id,
+                    c.chunk_index,
+                    c.text,
+                    c.parent_text,
+                    c.heading,
+                    c.heading_breadcrumb,
+                    c.page_start,
+                    c.page_end,
+                    c.metadata,
+                    c.embedding,
+                    c.search_vector,
+                    c.normalized_text,
+                    d.*
+                FROM document_chunks AS c
+                JOIN visible_documents AS d ON d.visible_id = c.document_id
             ),
             dense AS (
                 SELECT
@@ -405,6 +412,9 @@ async def search(
                 FROM eligible AS e
                 CROSS JOIN query_input AS q
                 WHERE :use_lexical
+                  -- Let PostgreSQL restrict common words by document_id
+                  -- before fetching and ranking global full-text matches.
+                  AND e.document_id = ANY(ARRAY(SELECT visible_id FROM visible_documents))
                   AND e.search_vector IS NOT NULL
                   AND e.search_vector @@ q.ts_query
                 ORDER BY ts_rank_cd(e.search_vector, q.ts_query, 32) DESC, e.id
@@ -501,15 +511,12 @@ async def search(
                     e.knowledge_base_version,
                     e.chunk_index,
                     e.text,
-                    LEFT(e.parent_text, :parent_preview_chars) AS parent_text,
-                    COALESCE(length(e.parent_text) > :parent_preview_chars, false)
-                        AS parent_text_truncated,
+                    e.parent_text,
                     e.heading,
                     e.heading_breadcrumb,
                     e.page_start,
                     e.page_end,
-                    e.parent_page_start,
-                    e.parent_page_end,
+                    e.metadata,
                     f.dense_score,
                     f.lexical_score,
                     f.exact_score,
@@ -550,14 +557,15 @@ async def search(
                 knowledge_base_version,
                 chunk_index,
                 text,
-                parent_text,
-                parent_text_truncated,
+                -- Decode large parent text only for the winning passages.
+                LEFT(parent_text, :parent_preview_chars) AS parent_text,
+                COALESCE(length(parent_text) > :parent_preview_chars, false) AS parent_text_truncated,
                 heading,
                 heading_breadcrumb,
                 page_start,
                 page_end,
-                parent_page_start,
-                parent_page_end,
+                metadata ->> 'parent_page_start' AS parent_page_start,
+                metadata ->> 'parent_page_end' AS parent_page_end,
                 CASE
                     WHEN exact_score IS NULL THEN dense_score
                     WHEN dense_score IS NULL THEN exact_score
