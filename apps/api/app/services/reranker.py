@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import httpx
@@ -37,16 +38,18 @@ class RerankerClient:
                 response.raise_for_status()
                 payload = response.json()
         except (httpx.HTTPError, ValueError) as exc:
-            raise RerankError(f"Reranker service is unavailable: {exc}") from exc
+            raise RerankError("Сервис ранжирования временно недоступен.") from exc
 
-        scores = payload.get("scores")
+        scores = payload.get("scores") if isinstance(payload, dict) else None
         if not isinstance(scores, list) or len(scores) != len(documents):
             raise RerankError("Reranker returned an unexpected number of scores")
 
         try:
             parsed_scores = [float(score) for score in scores]
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise RerankError("Reranker returned invalid scores") from exc
+        if not all(map(math.isfinite, parsed_scores)):
+            raise RerankError("Reranker returned invalid scores")
 
         return RerankOutput(
             model=str(payload.get("model") or settings.rerank_model),

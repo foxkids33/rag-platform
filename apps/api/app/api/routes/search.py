@@ -37,7 +37,6 @@ MAX_CANDIDATES = 200
 PARENT_PREVIEW_CHARS = 12000
 
 PAGE_MARKER_RE = re.compile(r"^\s*\d{1,4}\s+из\s+\d{1,4}\s*$", re.IGNORECASE)
-STANDALONE_PAGE_RE = re.compile(r"^\s*\d{1,4}\s*$")
 DOT_LEADER_RE = re.compile(r"\.{4,}")
 URL_OR_EMAIL_RE = re.compile(r"(?:https?://|www\.|\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,})", re.IGNORECASE)
 WORD_RE = re.compile(r"[0-9A-Za-zА-Яа-яЁё]+(?:[.\-][0-9A-Za-zА-Яа-яЁё]+)*")
@@ -67,7 +66,7 @@ QUERY_STOP_WORDS = {
 
 
 class SearchRequest(BaseModel):
-    query: str = Field(min_length=2, max_length=2000)
+    query: str = Field(min_length=2, max_length=4000)
     limit: int = Field(default=8, ge=1, le=20)
     mode: Literal["hybrid", "semantic", "lexical", "dense"] = "hybrid"
     rerank: bool = True
@@ -81,6 +80,9 @@ class SearchResult(BaseModel):
     text: str
     parent_text: str | None
     parent_text_truncated: bool
+    # Internal provenance for answer excerpts that include sibling text.
+    parent_page_start: int | None = Field(default=None, exclude=True)
+    parent_page_end: int | None = Field(default=None, exclude=True)
     heading: str | None
     heading_breadcrumb: str | None
     page_start: int | None
@@ -145,7 +147,7 @@ def _clean_rerank_text(value: str) -> str:
             if cleaned_lines and cleaned_lines[-1] != "":
                 cleaned_lines.append("")
             continue
-        if PAGE_MARKER_RE.fullmatch(line) or STANDALONE_PAGE_RE.fullmatch(line):
+        if PAGE_MARKER_RE.fullmatch(line):
             continue
         if DOT_LEADER_RE.search(line):
             continue
@@ -153,7 +155,7 @@ def _clean_rerank_text(value: str) -> str:
             continue
         if line.casefold() in {"оглавление", "содержание"}:
             continue
-        if line == previous_line:
+        if line == previous_line and not any(ch.isdigit() for ch in line):
             continue
 
         cleaned_lines.append(line)
@@ -346,6 +348,8 @@ async def search(
                     c.heading_breadcrumb,
                     c.page_start,
                     c.page_end,
+                    c.metadata ->> 'parent_page_start' AS parent_page_start,
+                    c.metadata ->> 'parent_page_end' AS parent_page_end,
                     c.embedding,
                     c.search_vector,
                     c.normalized_text,
@@ -504,6 +508,8 @@ async def search(
                     e.heading_breadcrumb,
                     e.page_start,
                     e.page_end,
+                    e.parent_page_start,
+                    e.parent_page_end,
                     f.dense_score,
                     f.lexical_score,
                     f.exact_score,
@@ -514,6 +520,15 @@ async def search(
                     row_number() OVER (
                         PARTITION BY COALESCE(e.parent_chunk_id, e.id)
                         ORDER BY
+                            -- In comparisons a repeated product header can
+                            -- otherwise evict the best semantic passage in
+                            -- this section. Prefer a complete match first.
+                            CASE
+                                WHEN :exact_identifier_count <= 1 THEN 0
+                                WHEN f.exact_score = 1 THEN 2
+                                WHEN f.exact_score > 0 AND f.dense_rank = 1 THEN 1
+                                ELSE 0
+                            END DESC,
                             f.rrf_score DESC,
                             f.dense_score DESC NULLS LAST,
                             f.lexical_score DESC NULLS LAST,
@@ -541,6 +556,8 @@ async def search(
                 heading_breadcrumb,
                 page_start,
                 page_end,
+                parent_page_start,
+                parent_page_end,
                 CASE
                     WHEN exact_score IS NULL THEN dense_score
                     WHEN dense_score IS NULL THEN exact_score

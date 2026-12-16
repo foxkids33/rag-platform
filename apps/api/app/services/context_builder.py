@@ -4,6 +4,7 @@ import re
 import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
+from itertools import pairwise
 from typing import Protocol
 
 from app.services.query_signals import (
@@ -14,7 +15,6 @@ from app.services.query_signals import (
 from app.services.rag_quality import evidence_status, source_quality_score
 
 PAGE_MARKER_RE = re.compile(r"^\s*\d{1,4}\s+из\s+\d{1,4}\s*$", re.IGNORECASE)
-STANDALONE_PAGE_RE = re.compile(r"^\s*\d{1,4}\s*$")
 DOT_LEADER_RE = re.compile(r"\.{4,}")
 CODE_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 URL_OR_EMAIL_RE = re.compile(
@@ -74,6 +74,12 @@ BREADCRUMB_SIGNAL_WEIGHT = 0.15
 RERANK_QUERY_SELECTION_MAX_WEIGHT = 0.10
 SOFT_CYRILLIC_PREFIX_CHARS = 5
 QUERY_RELEVANCE_RESERVED_SOURCES = 2
+_SUBQUESTION = re.compile(
+    r"(?:^|[.;,:?!]\s*|\s+(?:и|а|или)\s+)"
+    r"((?:(?:с|в|у|от|по|для|за|из|на|через)\s+)?"
+    r"(?:сколько|скольких|како\w*|каки\w*|какая|какую|кто|что|как|где|почему|зачем|когда)\b)",
+    re.IGNORECASE,
+)
 VERIFICATION_QUERY_RE = re.compile(
     r"\b(?:провер\w*|признак\w*|убед\w*|подтверд\w*|успеш\w*|результат\w*)\b",
     re.IGNORECASE,
@@ -92,6 +98,8 @@ class SearchResultLike(Protocol):
     chunk_index: int
     text: str
     parent_text: str | None
+    parent_page_start: int | None
+    parent_page_end: int | None
     heading: str | None
     heading_breadcrumb: str | None
     page_start: int | None
@@ -183,7 +191,9 @@ def clean_context_text(value: str) -> str:
             if cleaned_lines and cleaned_lines[-1] != "":
                 cleaned_lines.append("")
             continue
-        if PAGE_MARKER_RE.fullmatch(line) or STANDALONE_PAGE_RE.fullmatch(line):
+        # A standalone number can be a table cell, a year or an XML field.
+        # Only an explicit pagination marker is evidence of a page counter.
+        if PAGE_MARKER_RE.fullmatch(line):
             continue
         if DOT_LEADER_RE.search(line):
             continue
@@ -191,7 +201,7 @@ def clean_context_text(value: str) -> str:
             continue
         if line.casefold() in {"оглавление", "содержание"}:
             continue
-        if line == previous_line:
+        if line == previous_line and not any(ch.isdigit() for ch in line):
             continue
         cleaned_lines.append(line)
         previous_line = line
@@ -388,13 +398,14 @@ def _query_relevance_score(
     result: SearchResultLike,
     signal_weights: dict[str, float],
     anchors: set[str],
+    supplement: str = "",
 ) -> float:
     if not signal_weights:
         return 0.0
 
     direct_tokens = {
         token
-        for value in (result.text, result.heading or "")
+        for value in (result.text, result.heading or "", supplement)
         for raw_token in WORD_RE.findall(value)
         if (token := _normalise_signal_token(raw_token))
     }
@@ -439,6 +450,108 @@ def _query_relevance_score(
         (1.0 - QUERY_ANCHOR_SHARE) * weighted_coverage
         + QUERY_ANCHOR_SHARE * anchor_coverage
     )
+
+
+def _related_passage(
+    result: SearchResultLike, weights: dict[str, float], anchors: set[str], limit: int,
+) -> str:
+    """Find a short matching passage lost to parent deduplication.
+
+    Only complete, same-section prose parents are eligible. The matching leaf
+    and its citation stay intact; never fill space with an unrelated prefix.
+    """
+    parent = result.parent_text
+    if (
+        not weights or not parent or getattr(result, "parent_text_truncated", False)
+        or not result.filename.lower().endswith((".txt", ".pdf", ".docx", ".md", ".markdown"))
+        or len(result.text) < 240 or len(parent) <= len(result.text)
+        or re.search(r"(?m)^ {0,3}(\x60{3,}|~{3,})", parent)
+    ):
+        return ""
+    available = min(1100, limit - len(result.text) - 7)
+    before, leaf, after = parent.partition(result.text)
+    if available < 250 or not leaf:
+        return ""
+    soft = {
+        term[:SOFT_CYRILLIC_PREFIX_CHARS]: term
+        for term in weights if term not in anchors and re.fullmatch(r"[а-я]{6,}", term)
+    }
+    title = before.split("\n", 1)[0].strip() if before else ""
+    title_terms = {_normalise_signal_token(word) for word in WORD_RE.findall(title)}
+    include_title = (
+        0 < len(title) <= 150 and available > 500 and title not in leaf
+        and len(title_terms & weights.keys()) >= 3 and bool(title_terms & anchors)
+    )
+    if include_title:
+        available -= len(title) + 7
+    in_leaf = {_normalise_signal_token(word) for word in WORD_RE.findall(leaf)}
+    best_score = 0.0
+    best = ""
+    for section in (before, after):
+        body = clean_context_text(section)
+        if not body:
+            continue
+        # Score compact overlapping windows. A frequent product name alone
+        # is deliberately insufficient to select a second passage.
+        width = min(available, 500)
+        step = width // 2
+        for start in range(0, len(body), step):
+            part = body[start:start + width]
+            found = set()
+            compound_terms = set()
+            for word in WORD_RE.findall(part):
+                token = _normalise_signal_token(word)
+                if token in weights:
+                    found.add(token)
+                elif len(token) >= 6 and (term := soft.get(token[:SOFT_CYRILLIC_PREFIX_CHARS])):
+                    found.add(term)
+                if "-" in word and token not in weights:
+                    compound_terms.update(
+                        sub for sub in word.casefold().split("-")
+                        if sub in weights and sub not in anchors
+                    )
+            found.update(compound_terms)
+            if not found or found <= anchors:
+                continue
+            score = sum(weights[t] for t in found if t not in anchors)
+            score += sum(weights[t] * 0.3 for t in found if t in anchors)
+            # Specialized terms such as a named interface are more specific
+            # than a generic repeated product name.
+            score += sum(weights[t] for t in compound_terms - in_leaf if len(t) >= 6)
+            if score <= best_score:
+                continue
+            left = max(0, min(start - (available - width) // 2, len(body) - available))
+            right = left + available
+            excerpt = body[left:right]
+            if left and " " in excerpt:
+                excerpt = excerpt.split(" ", 1)[-1]
+            if right < len(body) and " " in excerpt:
+                excerpt = excerpt.rsplit(" ", 1)[0]
+            if len(excerpt.strip()) >= 40 and excerpt.strip() not in result.text:
+                best, best_score = excerpt.strip(), score
+    if include_title and best and title not in best:
+        return f"{title}\n\n[…]\n\n{best}"
+    return best
+
+
+def _question_parts(question: str) -> list[str]:
+    """Separate independent questions, keeping a single shared retrieval and ACL check."""
+    starts = [match.start(1) for match in _SUBQUESTION.finditer(question)]
+    if not 2 <= len(starts) <= 3:
+        return []
+    parts = [
+        re.split(r"[?!;]", question[a:b], maxsplit=1)[0].strip()
+        for a, b in zip(starts, [*starts[1:], len(question)], strict=True)
+    ]
+    return parts if all(len(_query_signal_weights(part)[0]) >= 2 for part in parts) else []
+
+
+def _phrase_hits(question: str, text: str) -> int:
+    def pairs(value: str) -> set[tuple[str, str]]:
+        words = WORD_RE.findall(value.casefold())
+        return {(a, b) for a, b in pairwise(words) if min(len(a), len(b)) >= 3}
+
+    return len(pairs(question) & pairs(text))
 
 
 def _selection_score(
@@ -644,14 +757,22 @@ def build_context(
     score_floor = max(min_source_score, (best_score or 0.0) * relative_source_score)
 
     signal_weights, anchors = _query_signal_weights(question)
+    supplements: dict[uuid.UUID, str] = {}
     ranked_candidates: list[tuple[SearchResultLike, float, float, float, int]] = []
     for position, (result, quality_score) in enumerate(
         zip(candidates, candidate_scores, strict=True)
     ):
+        supplement = (
+            _related_passage(result, signal_weights, anchors, max_source_chars)
+            if query_selection_weight and quality_score >= score_floor else ""
+        )
+        if supplement:
+            supplements[result.chunk_id] = supplement
         query_relevance_score = _query_relevance_score(
             result,
             signal_weights,
             anchors,
+            supplement,
         )
         selection_score = _selection_score(
             result,
@@ -697,6 +818,38 @@ def build_context(
             ),
         ]
 
+        # Exact identifiers can give many passages the same maximum quality.
+        # Keep the strongest dense match when it also carries that identifier.
+        leaders = relevance_leaders[:] if required_identifiers else relevance_leaders[:1]
+        dense_leader = next((
+            item for item in ranked_candidates
+            if required_identifiers
+            and getattr(item[0], "dense_rank", None) == 1
+            and item[0].exact_score
+            and item[0].rerank_score is None
+            and item[1] >= score_floor
+        ), None)
+        if dense_leader and dense_leader not in leaders:
+            leaders.append(dense_leader)
+        for part in _question_parts(question):
+            part_weights, part_anchors = _query_signal_weights(part)
+            matches = [
+                (
+                    _query_relevance_score(item[0], part_weights, part_anchors)
+                    + 0.25 * min(2, _phrase_hits(part, item[0].text))
+                    + 0.3 * item[1],
+                    item,
+                )
+                for item in ranked_candidates if item[1] >= score_floor
+            ]
+            if matches:
+                score, winner = max(matches, key=lambda match: (match[0], -match[1][4]))
+                if score > 0.5 and winner not in leaders:
+                    leaders.append(winner)
+        if leaders:
+            prioritized = {item[4] for item in leaders}
+            ranked_candidates = [*leaders, *(item for item in ranked_candidates if item[4] not in prioritized)]
+
     # A fenced block may be indivisible and larger than its fair share. Retry
     # such candidates after compact evidence, using only the remaining budget.
     selection_candidates = [(candidate, False) for candidate in ranked_candidates]
@@ -722,8 +875,13 @@ def build_context(
             )
         )
         source_text = result.text
-        if not technical and len(source_text.strip()) < 240 and result.parent_text:
+        used_parent = False
+        if (
+            not technical and len(source_text.strip()) < 240 and result.parent_text
+            and not getattr(result, "parent_text_truncated", False) and source_text in result.parent_text
+        ):
             source_text = result.parent_text
+            used_parent = source_text != result.text
 
         # Select compact evidence first. A parent section must not consume the
         # budget before other relevant leaf chunks have had a chance to enter.
@@ -737,6 +895,10 @@ def build_context(
                 source_budget = min(10000, max(0, max_context_chars - used_chars - 300))
 
         excerpt = focused_context_excerpt(source_text, question, source_budget)
+        supplement = supplements.get(result.chunk_id)
+        if supplement and len(excerpt) + len(supplement) + 7 <= source_budget:
+            excerpt = f"{excerpt}\n\n[…]\n\n{supplement}"
+            used_parent = True
         if technical and not excerpt.split("[Фрагмент инструкции:", 1)[0].strip():
             if not deferred:
                 selection_candidates.append((candidate, True))
@@ -751,6 +913,12 @@ def build_context(
             continue
 
         heading = result.heading_breadcrumb or result.heading
+        page_start, page_end = result.page_start, result.page_end
+        if used_parent and page_start is not None:
+            # A sibling can come from the next or previous page. Do not
+            # attribute the whole parent to the retrieved leaf's page.
+            page_start = min(page_start, getattr(result, "parent_page_start", None) or page_start)
+            page_end = max(page_end or result.page_start, getattr(result, "parent_page_end", None) or 0)
         source = ContextSource(
             index=len(sources) + 1,
             chunk_id=result.chunk_id,
@@ -758,8 +926,8 @@ def build_context(
             filename=result.filename,
             chunk_index=result.chunk_index,
             heading=heading,
-            page_start=result.page_start,
-            page_end=result.page_end,
+            page_start=page_start,
+            page_end=page_end,
             excerpt=excerpt,
             retrieval_rank=result.retrieval_rank,
             rerank_score=result.rerank_score,

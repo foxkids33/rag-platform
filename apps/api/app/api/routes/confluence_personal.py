@@ -25,7 +25,12 @@ from app.core.config import settings
 from app.core.security import Principal, get_current_principal
 from app.db.session import get_db
 from app.services import confluence_personal as personal
-from app.services.confluence import ConfluenceError, ConfluencePermissionError
+from app.services.confluence import (
+    ConfluenceAuthenticationError,
+    ConfluenceError,
+    ConfluencePermissionError,
+    ConfluenceUnavailableError,
+)
 
 router = APIRouter(tags=["personal-confluence"])
 CONNECTION = "/integrations/confluence/personal/connection"
@@ -51,12 +56,22 @@ async def upstream(
         raise HTTPException(503, "Не удалось открыть доверенное соединение Confluence.") from exc
     try:
         yield client
+    except ConfluenceAuthenticationError as exc:
+        raise HTTPException(
+            403, "Confluence отклонил личный токен. Проверьте срок действия и подключите "
+            "действующий токен. Если прежний токен ещё подключён, сначала нажмите «Отключить».",
+        ) from exc
     except ConfluencePermissionError as exc:
         raise HTTPException(
-            403, "Confluence отклонил токен или доступ к выбранной странице."
+            403, "Confluence запретил доступ. Проверьте права на пространство или страницу."
+        ) from exc
+    except ConfluenceUnavailableError as exc:
+        raise HTTPException(
+            502, "Нет связи с Confluence. Проверьте серверный VPN и повторите запрос. "
+            "Уже загруженные документы доступны для поиска.",
         ) from exc
     except ConfluenceError as exc:
-        raise HTTPException(502, "Не удалось прочитать Confluence через серверный VPN.") from exc
+        raise HTTPException(502, "Не удалось прочитать данные Confluence. Повторите запрос.") from exc
     finally:
         await client.close()
 

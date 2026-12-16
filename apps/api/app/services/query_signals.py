@@ -102,6 +102,27 @@ LIVE_INSTRUCTION_RE = re.compile(
     r"\bкак(?:ой|ую|им|ими)\s+команд|"
     r"\bhow\s+to\s+(?:check|view|get|measure)\b)"
 )
+_OPERATIONAL_PREDICATE = re.compile(
+    r"\b(?:работа(?:ет|ют)|исправ(?:ен|на|но|ны)|запущен[аыо]?|"
+    r"упал[аои]?|доступ(?:ен|на|но|ны)|отключен[аоы]?|включен[аоы]?)\b"
+)
+_STATUS_TAIL = re.compile(
+    r"(?P<prefix>.+?)(?:\s*[,;?!]\s*|\s+[—–]\s+)(?:а\s+)?"
+    r"(?:он[аои]?|они|это|вс[её]|сервис|кластер|узлы|компоненты)\s+"
+    r"(?:(?:вообще|сейчас|точно|ещ[её]|уже|вс[её]|действительно|не)\s+)*"
+    r"(?:работа(?:ет|ют)|исправ(?:ен|на|но|ны)|доступ(?:ен|на|но|ны)|упал[аои]?)"
+    r"\s*[?!.]*", re.IGNORECASE | re.DOTALL,
+)
+
+
+def documentation_part(question: str) -> str:
+    """Keep the useful 'why/how' part of a mixed question, not a request for telemetry."""
+    match = _STATUS_TAIL.fullmatch(question)
+    if match and re.search(r"\b(?:почему|зачем|как|что означает|отчего)\b", match["prefix"], re.IGNORECASE):
+        return match["prefix"].rstrip() + "?"
+    return question
+
+
 EXACT_CODE_REQUEST_MARKERS = (
     "дословн",
     "точное содержим",
@@ -128,6 +149,14 @@ def requests_live_operational_state(query: str) -> bool:
     normalized = " ".join(query.casefold().replace("ё", "е").split())
     if LIVE_INSTRUCTION_RE.search(normalized):
         return False
+    if _OPERATIONAL_PREDICATE.search(normalized):
+        if re.search(r"\b(?:как работает|почему|если|пример|по умолчанию)\b", normalized):
+            return False
+        if (
+            re.search(r"\b(?:сейчас|прямо теперь|в данный момент|вообще)\b", normalized)
+            or PERSONAL_SCOPE_RE.search(normalized)
+        ):
+            return True
     return (
         PERSONAL_SCOPE_RE.search(normalized) is not None
         and any(marker in normalized for marker in LIVE_TIME_MARKERS)

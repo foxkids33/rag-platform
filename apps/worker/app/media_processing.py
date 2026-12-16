@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import math
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -72,6 +73,33 @@ def _normalized_image(image: Image.Image) -> Image.Image:
     return oriented.convert("RGB")
 
 
+def _column_layout(text: str) -> bool:
+    """Detect likely column-by-column reading of a table without grid lines."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return (
+        len(lines) >= 8
+        and sum(len(line.split()) == 1 for line in lines) >= 0.75 * len(lines)
+        and sum(bool(re.fullmatch(r"[+-]?\d+(?:[.,]\d+)?", line)) for line in lines) >= 3
+    )
+
+
+def _prefer_table_rows(columns: str, rows: str) -> bool:
+    # A second segmentation can also destroy grid lines or invent values.
+    # Keep it only if it restores rows without losing the numbers or labels.
+    from collections import Counter
+
+    def numbers(value: str) -> Counter[str]:
+        return Counter(re.findall(r"(?<!\w)[+-]?\d+(?:[.,]\d+)?(?!\w)", value))
+
+    labels = set(re.findall(r"[^\W\d_]{3,}", columns.casefold()))
+    matched = labels.intersection(re.findall(r"[^\W\d_]{3,}", rows.casefold()))
+    return (
+        sum(len(line.split()) >= 3 and bool(re.search(r"\d", line)) for line in rows.splitlines()) >= 3
+        and bool(labels) and len(matched) >= 0.8 * len(labels)
+        and numbers(columns) <= numbers(rows)
+    )
+
+
 def _ocr(image: Image.Image, budget: MediaBudget) -> tuple[str, list[str]]:
     if not settings.ocr_enabled:
         return "", ["ocr_disabled"]
@@ -86,26 +114,47 @@ def _ocr(image: Image.Image, budget: MediaBudget) -> tuple[str, list[str]]:
     if not executable:
         return "", ["ocr_engine_unavailable"]
     encoded = BytesIO()
-    image.save(encoded, format="PNG")
+    if max(image.size) <= 1000 and 4 * image.width * image.height <= settings.image_max_pixels:
+        with image.resize((2 * image.width, 2 * image.height), Image.Resampling.LANCZOS) as enlarged:
+            enlarged.save(encoded, format="PNG")
+    else:
+        image.save(encoded, format="PNG")
     started = time.monotonic()
     budget.ocr_pages += 1
-    try:
+    timeout = min(settings.ocr_timeout_seconds, remaining)
+
+    def recognize(mode: str, seconds: float) -> str:
         result = subprocess.run(
-            [executable, "stdin", "stdout", "-l", settings.ocr_languages, "--psm", "3"],
+            [executable, "stdin", "stdout", "-l", settings.ocr_languages, "--psm", mode],
             input=encoded.getvalue(),
             capture_output=True,
-            timeout=min(settings.ocr_timeout_seconds, remaining),
+            timeout=seconds,
             check=False,
             env={**os.environ, "OMP_THREAD_LIMIT": "2"},
         )
         if result.returncode != 0:
-            return "", ["ocr_failed_check_installed_languages"]
+            raise subprocess.CalledProcessError(result.returncode, executable)
         text = (
             result.stdout.decode("utf-8", errors="replace").replace("\x00", "").strip()
         )
         if len(text) > settings.parser_max_text_chars:
             raise ValueError("OCR output exceeds the extracted text safety limit")
+        return text
+
+    try:
+        # Automatic segmentation with orientation detection handles upside-down scans.
+        text = recognize("1", timeout)
+        remaining_page = timeout - (time.monotonic() - started)
+        if remaining_page >= 0.5 and _column_layout(text):
+            try:
+                rows = recognize("6", remaining_page)
+            except (subprocess.SubprocessError, OSError):
+                return text, ["ocr_table_retry_failed"]
+            if _prefer_table_rows(text, rows):
+                text = rows
         return text, [] if text else ["ocr_no_readable_text"]
+    except subprocess.CalledProcessError:
+        return "", ["ocr_failed_check_installed_languages"]
     except subprocess.TimeoutExpired:
         return "", ["ocr_timeout"]
     except OSError:

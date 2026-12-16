@@ -196,6 +196,30 @@ def _parse_confluence(data: bytes) -> list[ParsedChunk]:
     return _build_parent_groups(records)
 
 
+def _table_chunks(rows: list[str], *, has_header: bool) -> list[str]:
+    """Split at row boundaries and carry a short column header into later chunks."""
+    limit = settings.chunk_max_chars
+    header = rows[0] if has_header and rows and len(rows[0]) <= limit // 4 else ""
+    chunks: list[str] = []
+    current: list[str] = []
+    size = 0
+    for row in rows:
+        if current and size + 1 + len(row) > limit:
+            chunks.append("\n".join(current))
+            current, size = [], 0
+        if len(row) > limit:
+            # One field can exceed the normal text budget on its own.
+            chunks.extend(split_into_chunks(row))
+            continue
+        if not current and chunks and header and len(header) + 1 + len(row) <= limit:
+            current, size = [header], len(header)
+        size += len(row) + bool(current)
+        current.append(row)
+    if current:
+        chunks.append("\n".join(current))
+    return chunks
+
+
 def _parse_docx(filename: str, data: bytes) -> list[ParsedChunk]:
     """Parse DOCX deterministically without initializing OCR/Torch models.
 
@@ -245,7 +269,8 @@ def _parse_docx(filename: str, data: bytes) -> list[ParsedChunk]:
                     heading_stack.append("")
                 heading_stack.append(text)
                 continue
-            blocks.append((text, [item for item in heading_stack if item], "paragraph"))
+            for part in split_into_chunks(text):
+                blocks.append((part, [item for item in heading_stack if item], "paragraph"))
         elif kind == "tbl":
             rows: list[str] = []
             for row in element.findall(f"{WORD_NAMESPACE}tr"):
@@ -253,11 +278,17 @@ def _parse_docx(filename: str, data: bytes) -> list[ParsedChunk]:
                     _docx_text(cell)
                     for cell in row.findall(f"{WORD_NAMESPACE}tc")
                 ]
-                cells = [cell for cell in cells if cell]
-                if cells:
+                # Empty cells preserve column positions in the source table.
+                if any(cells):
                     rows.append(" | ".join(cells))
-            if rows:
-                blocks.append(("\n".join(rows), [item for item in heading_stack if item], "table"))
+            marker = element.find(
+                f"{WORD_NAMESPACE}tr/{WORD_NAMESPACE}trPr/{WORD_NAMESPACE}tblHeader"
+            )
+            has_header = marker is not None and marker.get(
+                f"{WORD_NAMESPACE}val", "1"
+            ).lower() not in {"0", "false", "off"}
+            for part in _table_chunks(rows, has_header=has_header):
+                blocks.append((part, [item for item in heading_stack if item], "table"))
 
     records: list[dict[str, Any]] = []
     group: list[str] = []
@@ -329,7 +360,25 @@ def _parse_plain_text(filename: str, data: bytes) -> list[ParsedChunk]:
     if not text:
         return []
 
-    children = split_into_chunks(text)
+    if filename.lower().endswith(".csv"):
+        rows = text.splitlines()
+        # Headerless logs must not acquire a made-up column name. Repeat the
+        # first row only for a clear switch from field names to numeric values.
+        first = rows[0].split("|")
+        sample = [line.split("|") for line in rows[1:21]]
+        has_header = (
+            bool(sample)
+            and all(len(row) == len(first) for row in sample)
+            and any(
+                re.search(r"[^\W\d_]", name) and all(
+                    re.fullmatch(r"\s*[+-]?\d+(?:[.,]\d+)?\s*", row[i]) for row in sample
+                )
+                for i, name in enumerate(first)
+            )
+        )
+        children = _table_chunks(rows, has_header=has_header)
+    else:
+        children = split_into_chunks(text)
     records = [
         {
             "text": child,

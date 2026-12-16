@@ -108,7 +108,24 @@ def test_disjunctive_lexical_query_splits_identifiers_and_removes_stop_words() -
     ) == "показано OR ostor OR agentd OR env OR multimount"
 
 
+def test_rerank_preserves_standalone_measurements() -> None:
+    from app.api.routes.search import _clean_rerank_text
+
+    assert _clean_rerank_text("Лимиты\n47\n47\n0\n10 из 50") == "Лимиты\n47\n47\n0"
+
+
 def test_live_state_detection_separates_observation_from_instructions() -> None:
+    from app.services.query_signals import documentation_part
+
+    assert requests_live_operational_state("Сервис вообще работает?")
+    assert requests_live_operational_state("Доступен ли мой сервер сейчас?")
+    assert requests_live_operational_state("Узлы уже запущены на моём стенде?")
+    assert not requests_live_operational_state("Как работает сервис репликации?")
+    assert not requests_live_operational_state("Как проверить, работает ли мой сервер сейчас?")
+    assert not requests_live_operational_state("Работает ли приложение на Linux?")
+    mixed = "Почему в списке нет узлов, они вообще работают?"
+    assert documentation_part(mixed) == "Почему в списке нет узлов?"
+    assert documentation_part("Что означает код 22?") == "Что означает код 22?"
     assert requests_live_operational_state(
         "Какова текущая загрузка CPU каждого узла моего кластера прямо сейчас?"
     )

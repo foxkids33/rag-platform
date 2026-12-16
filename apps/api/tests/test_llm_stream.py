@@ -4,7 +4,42 @@ import json
 import httpx
 import pytest
 
-from app.services.llm import LLMClient, LLMStreamEnd, settings
+from app.services.llm import LLMClient, LLMError, LLMStreamEnd, settings
+
+
+@pytest.mark.parametrize("body", [
+    "",
+    "data: [DONE]\n\n",
+    'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n',
+    "data: not-json\n\n",
+])
+async def test_empty_or_broken_model_stream_is_an_error(monkeypatch, body):
+    monkeypatch.setattr(settings, "vllm_model", "test-model")
+    client = LLMClient()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, text=body)
+    )) as transport:
+        client._client = transport
+        with pytest.raises(LLMError):
+            _ = [event async for event in client.stream_chat([], max_tokens=800, temperature=0)]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_provider_errors_do_not_expose_internal_addresses(monkeypatch, stream):
+    monkeypatch.setattr(settings, "vllm_model", "test-model")
+    monkeypatch.setattr(settings, "vllm_base_url", "https://private.internal/v1")
+    client = LLMClient()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda request: httpx.Response(503, text="internal diagnostic")
+    )) as transport:
+        client._client = transport
+        with pytest.raises(LLMError) as error:
+            if stream:
+                _ = [event async for event in client.stream_chat([], max_tokens=800, temperature=0)]
+            else:
+                await client.chat([], max_tokens=800, temperature=0)
+    assert "private.internal" not in str(error.value)
+    assert "internal diagnostic" not in str(error.value)
 
 
 @pytest.mark.parametrize("enable_thinking", [None, False, True])

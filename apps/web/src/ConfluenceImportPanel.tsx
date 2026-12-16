@@ -307,14 +307,14 @@ function PersonalConnection(props: Props) {
                   ? <a href={tokenSettings.href} target="_blank" rel="noopener noreferrer">Откройте личные токены в Confluence</a>
                   : "Откройте личные токены в Confluence"}. В меню это аватар → Настройки → Personal access tokens.</li>
                 <li>Нажмите <strong>Create token</strong>, назовите токен <strong>RAG</strong> и нажмите <strong>Create</strong>.</li>
-                <li>Скопируйте токен до закрытия окна, вставьте его ниже и нажмите «Подключить».</li>
+                <li>Скопируйте токен до закрытия окна, вставьте его ниже и нажмите «Подключить». Для повторного входа его можно сохранить в разрешённом менеджере паролей.</li>
               </ol>
               <label htmlFor="confluence-personal-token">Личный токен доступа Confluence</label>
               <div className="connector-enrollment-row">
                 <input id="confluence-personal-token" name="personal-token" type="password" aria-describedby="personal-token-steps" autoComplete="off" spellCheck={false} maxLength={4096} required disabled={busy} />
                 <button type="submit" className="primary-button" disabled={busy}>{busy ? "Проверяю…" : "Подключить"}</button>
               </div>
-              <small>Токен действует для текущего сеанса RAG. Пространства и страницы открываются с вашими правами.</small>
+              <small>RAG использует ваши права в текущем сеансе. В другом браузере или после выхода можно заново вставить тот же действующий токен.</small>
             </form>
           ) : <p className="integration-hint">Личный токен подключён для текущего сеанса RAG.</p>}
       </section>

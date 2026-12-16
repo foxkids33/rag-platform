@@ -23,6 +23,56 @@ async def dispose_database_pool_after_test():
 
 
 @pytest.mark.asyncio
+async def test_comparison_keeps_best_dense_passage_within_its_parent(monkeypatch):
+    from app.api.routes import search as search_route
+
+    principal = Principal(subject="compare", tenant_id="test", roles=frozenset(), claims={})
+    workspace_id, document_id, parent = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    query_vector = [1.0] + [0.0] * 383
+
+    async def embed_query(_query):
+        return query_vector
+
+    monkeypatch.setattr(search_route.embeddings, "embed_query", embed_query)
+    async with SessionLocal() as db:
+        db.add(Workspace(
+            id=workspace_id, tenant_id=principal.tenant_id, user_id=principal.subject,
+            name="Comparisons", source_mode="USER_DOCUMENTS",
+        ))
+        await db.flush()
+        db.add(Document(
+            id=document_id, workspace_id=workspace_id, filename="service.txt",
+            object_key=f"tests/{document_id}/service.txt", mime_type="text/plain",
+            sha256="d" * 64, status="READY", search_enabled=True, source_type="UPLOAD",
+        ))
+        await db.flush()
+        rows = [
+            "ARCH-421 Compare storage ARCH-421 Compare storage",
+            "ARCH-421 keeps backups for 47 days.",
+            "ARCH-422 uses a second location.",
+        ]
+        for i, body in enumerate(rows):
+            db.add(DocumentChunk(
+                document_id=document_id, chunk_index=i, text=body,
+                parent_chunk_id=parent if i < 2 else None,
+                normalized_text=normalize_exact_text(body),
+                embedding=query_vector if i == 1 else [0.0, 1.0] + [0.0] * 382,
+                metadata_={},
+            ))
+        await db.flush()
+        await db.execute(text(
+            "UPDATE document_chunks SET search_vector=to_tsvector('simple', text) "
+            "WHERE document_id=:document_id"
+        ), {"document_id": document_id})
+        response = await search(
+            workspace_id,
+            SearchRequest(query="Compare storage ARCH-421 and ARCH-422", mode="hybrid", rerank=False),
+            db, principal,
+        )
+        assert {item.chunk_index for item in response.results} == {1, 2}
+
+
+@pytest.mark.asyncio
 async def test_exact_identifier_channel_executes_against_postgres(monkeypatch) -> None:
     workspace_id = uuid.uuid4()
     document_id = uuid.uuid4()

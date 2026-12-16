@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 from typing import Literal
+
+from app.services.rag_quality import parse_citations
 
 ANSWER_MARKER = "[[ANSWER]]"
 ABSTAIN_MARKER = "[[ABSTAIN]]"
@@ -36,7 +37,6 @@ _LEGACY_REFUSAL_PREFIXES = (
     "the available documents do not ",
     "there is insufficient information in the provided context",
 )
-_CITATION_RE = re.compile(r"\[\d+\]")
 
 
 @dataclass(frozen=True)
@@ -48,7 +48,7 @@ class ResolvedAnswer:
 
     @property
     def has_citations(self) -> bool:
-        return _CITATION_RE.search(self.text) is not None
+        return bool(parse_citations(self.text)[1])
 
 
 def _first_control_marker(text: str) -> str | None:

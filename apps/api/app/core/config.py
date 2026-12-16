@@ -134,6 +134,7 @@ class Settings(BaseSettings):
     rag_max_sources_per_document: int = 3
     rag_query_selection_weight: float = Field(default=0.30, ge=0.0, le=1.0)
     rag_answer_candidate_limit: int = Field(default=20, ge=1, le=20)
+    rag_semantic_retry_seconds: float = Field(default=18.0, ge=0.0, le=60.0)
     rag_strong_evidence_score: float = 0.50
     rag_limited_evidence_score: float = 0.15
     embedding_base_url: str = "http://embedding:8080"

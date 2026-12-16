@@ -455,12 +455,13 @@ function citedSources(message: ChatMessage): AnswerSource[] {
 }
 
 function renderCitations(message: ChatMessage, content: string, prefix: string): ReactNode[] {
-  return content.split(/(\[\d+\])/g).map((part, index) => {
+  return content.split(/(\x60[^\x60\n]*\x60|\[\d+\])/g).map((part, index) => {
     const match = part.match(/^\[(\d+)\]$/);
     if (!match) return <span key={`${message.id}-${prefix}-text-${index}`}>{part}</span>;
 
     const sourceIndex = Number(match[1]);
-    const exists = message.sources?.some((source) => source.index === sourceIndex);
+    const exists = message.metadata?.cited_source_indices?.includes(sourceIndex)
+      && message.sources?.some((source) => source.index === sourceIndex);
     if (!exists) return <span key={`${message.id}-${prefix}-citation-${index}`}>{part}</span>;
 
     return (
@@ -1738,26 +1739,27 @@ export function App() {
                       <span>{workspaceModeLabel(message.metadata.workspace_source_mode)}</span>
                       <span>{message.metadata.rerank_applied ? "reranker применён" : "без reranker"}</span>
                       <span>{message.metadata.context_chars.toLocaleString("ru-RU")} символов контекста</span>
-                      <span>
-                        {message.metadata.evidence_status === "strong"
-                          ? "доказательства: сильные"
-                          : message.metadata.evidence_status === "limited"
-                            ? "доказательства: ограниченные"
-                            : "недостаточно доказательств"}
-                      </span>
-                      {message.metadata.abstained && (
+                      {message.metadata.abstained ? (
                         <span>
                           {message.metadata.abstention_reason === "code_integrity_validation_failed"
-                            ? "отказ: дословность кода не подтверждена"
-                            : message.metadata.abstention_reason === "insufficient_retrieval_evidence"
-                            ? "безопасный отказ: слабые retrieval-доказательства"
-                            : "безопасный отказ: контекст не подтверждает ответ"}
+                            ? "дословность кода не подтверждена"
+                            : message.metadata.abstention_reason === "citation_validation_failed"
+                            ? "не удалось подтвердить ссылки"
+                            : "в источниках недостаточно данных для ответа"}
+                        </span>
+                      ) : (
+                        <span>
+                          {message.metadata.evidence_status === "strong"
+                            ? "высокое совпадение с запросом"
+                            : message.metadata.evidence_status === "limited"
+                              ? "частичное совпадение с запросом"
+                              : "недостаточно данных"}
                         </span>
                       )}
                       {!message.metadata.abstained && message.metadata.citation_valid != null && (
                         <span>
                           {message.metadata.citation_valid
-                            ? "ссылки проверены"
+                            ? "номера ссылок проверены"
                             : "есть проблема со ссылками"}
                         </span>
                       )}

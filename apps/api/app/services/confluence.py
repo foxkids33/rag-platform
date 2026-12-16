@@ -21,6 +21,10 @@ class ConfluencePermissionError(ConfluenceError):
     """The upstream account or resource permission was denied."""
 
 
+class ConfluenceAuthenticationError(ConfluencePermissionError):
+    """Confluence rejected the credentials, independently of page permissions."""
+
+
 @dataclass(frozen=True, slots=True)
 class ConfluencePage:
     id: str
@@ -123,8 +127,10 @@ class ConfluenceClient:
 
         if response.status_code in {301, 302, 303, 307, 308}:
             raise ConfluenceError("Confluence returned an unexpected redirect")
-        if response.status_code in {401, 403}:
-            raise ConfluencePermissionError("Confluence authentication or page permission was denied")
+        if response.status_code == 401:
+            raise ConfluenceAuthenticationError("Confluence authentication was denied")
+        if response.status_code == 403:
+            raise ConfluencePermissionError("Confluence page permission was denied")
         if response.status_code == 404:
             raise ConfluenceError("Confluence page or space was not found")
         if response.status_code >= 400:

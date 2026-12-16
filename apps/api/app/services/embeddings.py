@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import httpx
 
 from app.core.config import settings
@@ -26,10 +28,10 @@ class EmbeddingClient:
                 json={"inputs": inputs, "normalize": True, "truncate": True, "input_type": "query"},
             )
             response.raise_for_status()
-        except httpx.HTTPError as exc:
-            raise EmbeddingError("Embedding service is unavailable") from exc
+            payload = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise EmbeddingError("Сервис поиска временно недоступен. Повторите запрос позже.") from exc
 
-        payload = response.json()
         if not isinstance(payload, list) or len(payload) != len(inputs):
             raise EmbeddingError("Embedding service returned an invalid response")
 
@@ -39,7 +41,13 @@ class EmbeddingClient:
                 raise EmbeddingError(
                     f"Expected embedding dimension {settings.embedding_dim}"
                 )
-            vectors.append([float(value) for value in vector])
+            try:
+                values = [float(value) for value in vector]
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise EmbeddingError("Некорректный ответ сервиса поиска.") from exc
+            if not all(map(math.isfinite, values)):
+                raise EmbeddingError("Некорректный ответ сервиса поиска.")
+            vectors.append(values)
         return vectors
 
     async def embed_query(self, query: str) -> list[float]:

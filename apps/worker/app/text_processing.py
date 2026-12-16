@@ -24,13 +24,27 @@ class _TextExtractor(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
         self.ignored: list[str] = []
+        self.row: list[list[str]] = []
+
+    def _finish_row(self) -> None:
+        if self.row:
+            cells = [" ".join("".join(cell).split()) for cell in self.row]
+            if any(cells):
+                self.parts.extend(["\n", " | ".join(cells)])
+            self.row.clear()
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag.lower() in {"script", "style", "noscript", "template"}:
             self.ignored.append(tag.lower())
         if self.ignored:
             return
-        if tag.lower() in self.BLOCK_TAGS:
+        if tag in {"table", "tr"}:
+            self._finish_row()
+        if tag in {"td", "th"}:
+            self.row.append([])
+        elif tag in self.BLOCK_TAGS and self.row:
+            self.row[-1].append(" ")
+        elif tag in self.BLOCK_TAGS:
             self.parts.append("\n")
 
     def handle_endtag(self, tag: str) -> None:
@@ -38,12 +52,24 @@ class _TextExtractor(HTMLParser):
             if tag.lower() == self.ignored[-1]:
                 self.ignored.pop()
             return
-        if tag.lower() in self.BLOCK_TAGS:
+        if tag in {"tr", "table"}:
+            self._finish_row()
+        if tag in self.BLOCK_TAGS and self.row:
+            self.row[-1].append(" ")
+        elif tag in self.BLOCK_TAGS:
             self.parts.append("\n")
 
     def handle_data(self, data: str) -> None:
-        if not self.ignored:
+        if self.ignored:
+            return
+        if self.row:
+            self.row[-1].append(data)
+        else:
             self.parts.append(data)
+
+    def close(self) -> None:
+        super().close()
+        self._finish_row()
 
 
 def _decode(data: bytes) -> str:
@@ -104,13 +130,27 @@ def extract_text(filename: str, data: bytes) -> str:
             dialect = csv.excel
         try:
             rows = csv.reader(StringIO(text), dialect=dialect, strict=True)
-            text = "\n".join(" | ".join(cell.strip() for cell in row) for row in rows)
+            text = "\n".join(
+                " | ".join(" ".join(cell.split()) for cell in row) for row in rows
+            )
         except csv.Error as exc:
             raise ValueError("CSV document is invalid") from exc
     elif extension == ".xml":
         try:
             root = SafeET.fromstring(data, forbid_dtd=True, forbid_entities=True, forbid_external=True)
-            text = "\n".join(part.strip() for part in root.itertext() if part.strip())
+            # Keep mixed prose in reading order. For record-oriented XML, the
+            # leaf name supplies the meaning and often the unit of a value.
+            mixed = any(
+                (len(node) and (node.text or "").strip()) or (node.tail or "").strip()
+                for node in root.iter()
+            )
+            if mixed:
+                text = "\n".join(part.strip() for part in root.itertext() if part.strip())
+            else:
+                text = "\n".join(
+                    f"{node.tag.rsplit('}', 1)[-1]}: {node.text.strip()}"
+                    for node in root.iter() if node.text and node.text.strip()
+                )
         except (ParseError, DefusedXmlException) as exc:
             raise ValueError("XML document is invalid or contains forbidden declarations") from exc
     elif extension in {".html", ".htm"}:

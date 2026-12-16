@@ -20,6 +20,20 @@ def article(name):
     return Document(id=uuid4(), filename=name + ".md", title=name)
 
 
+@pytest.mark.parametrize("offset", [2400, 7300])
+def test_long_summary_samples_unsampled_topic_in_order_within_budget(offset):
+    text = "НАЧАЛО" + " Описание." * 500 + "СЕРЕДИНА" + " Описание." * 500 + "КОНЕЦ"
+    text = text[:offset] + " Ограничение для пакета составляет 73 дня. " + text[offset:]
+    generic = summaries.article_excerpt(text, 1800)
+    assert "73 дня" not in generic
+    assert summaries.article_excerpt(text, 1800, "Сделай краткую выжимку") == generic
+    chosen = summaries.article_excerpt(text, 1800, "Сделай выжимку. Какие есть ограничения?")
+    assert "73 дня" in chosen and "СЕРЕДИНА" in chosen
+    assert chosen.startswith("НАЧАЛО") and chosen.endswith("КОНЕЦ") and len(chosen) <= 1800
+    assert (chosen.index("73 дня") < chosen.index("СЕРЕДИНА")) == (offset < 5000)
+    assert summaries.article_excerpt("Короткий текст", 1800, "Ограничения?") == "Короткий текст"
+
+
 @pytest.mark.parametrize("question,count", [
     ("собери выжимку из трёх статей", 3),
     ("сделать сумаризацию по статье", 1),

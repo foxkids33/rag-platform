@@ -60,6 +60,7 @@ async def test_session_bound_upstream_permissions_and_vpn_outage(configured, mon
     owner = uuid4()
     credentials = {"token-A": "SPACE-A", "token-B": "SPACE-B"}
     vpn_up = True
+    denied = False
 
     async def current(request: Request):
         request.state.auth_session_hash = request.headers.get("session", "login1")
@@ -80,6 +81,8 @@ async def test_session_bound_upstream_permissions_and_vpn_outage(configured, mon
             raise httpx.ConnectError("Offline", request=request)
         if token not in credentials:
             return httpx.Response(401)
+        if denied:
+            return httpx.Response(403)
         if request.url.path == "/rest/api/user/current":
             return httpx.Response(200, json={"username": token[-1], "type": "known"})
         assert request.url.path == "/rest/api/space"
@@ -127,9 +130,15 @@ async def test_session_bound_upstream_permissions_and_vpn_outage(configured, mon
                 connection, headers=alice, json={"token": "expired-secret"}
             )
             assert rejected.status_code == 403 and "expired-secret" not in rejected.text
+            assert "отклонил личный токен" in rejected.json()["detail"]
+            denied = True
+            forbidden = await client.post(spaces, headers=alice)
+            assert forbidden.status_code == 403 and "права" in forbidden.json()["detail"]
+            denied = False
             vpn_up = False
             unavailable = await client.post(spaces, headers=alice)
             assert unavailable.status_code == 502 and "token-A" not in unavailable.text
+            assert "VPN" in unavailable.json()["detail"]
             vpn_up = True
             assert (await client.post(spaces, headers=alice)).json()["spaces"][0][
                 "key"

@@ -5,7 +5,36 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Protocol
 
-CITATION_RE = re.compile(r"\[(\d{1,3})\]")
+_FENCE = re.compile(r"^ {0,3}(\x60{3,}|~{3,})(.*)$")
+_PROSE_MARKERS = re.compile(
+    r"\x60[^\x60\n]*\x60|\[\s*(\d+(?:\s*[,;]\s*\d+)*)\s*\]"
+)
+
+
+def parse_citations(text: str) -> tuple[str, set[int]]:
+    """Canonicalize grouped references outside literal code, including invalid IDs."""
+    indices: set[int] = set()
+
+    def reference(match: re.Match[str]) -> str:
+        if match[1] is None:  # inline code
+            return match[0]
+        # Source IDs are one-based and bounded. Avoid unbounded integer parsing.
+        ids = [int(n) if len(n) <= 9 else 0 for n in re.findall(r"\d+", match[1])]
+        indices.update(ids)
+        return " ".join(f"[{i}]" for i in ids)
+
+    lines = text.split("\n")
+    opening = ""
+    for i, line in enumerate(lines):
+        marker = _FENCE.fullmatch(line.removesuffix("\r"))
+        if opening:
+            if marker and marker[1].startswith(opening) and not marker[2].strip():
+                opening = ""
+        elif marker:
+            opening = marker[1]
+        else:
+            lines[i] = _PROSE_MARKERS.sub(reference, line)
+    return "\n".join(lines), indices
 
 
 class QualityResultLike(Protocol):
@@ -67,7 +96,7 @@ def evidence_status(
 
 def audit_citations(answer: str, valid_source_indices: Iterable[int]) -> CitationAudit:
     valid_indices = set(valid_source_indices)
-    cited = sorted({int(match) for match in CITATION_RE.findall(answer)})
+    _, cited = parse_citations(answer)
     invalid = sorted(index for index in cited if index not in valid_indices)
     valid_cited = sorted(index for index in cited if index in valid_indices)
     return CitationAudit(

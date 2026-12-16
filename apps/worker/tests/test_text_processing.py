@@ -12,6 +12,62 @@ def test_extract_html_text() -> None:
     assert "<h1>" not in text
 
 
+def test_html_table_preserves_numeric_cells_order_and_ignores_scripts() -> None:
+    html = (
+        "<table><tr><th>Plan</th><th>Cost</th><th>Days</th></tr>"
+        "<tr><td>Trial</td><td></td><td><strong>47</strong><script>99</script></td></tr>"
+        "<tr><td>Test<br>Plan</td><td>0</td><td>26</td></tr></table><p>End</p>"
+    )
+    text = extract_text("plans.htm", html.encode())
+    assert "Plan | Cost | Days" in text
+    assert "Trial | | 47" in text
+    assert "Test Plan | 0 | 26" in text
+    assert "99" not in text and text.endswith("End")
+
+
+def test_xml_keeps_units_and_mixed_prose_order() -> None:
+    xml = b'<a xmlns:t="urn:x"><t:days>47</t:days><hours>0</hours></a>'
+    assert extract_text("data.xml", xml) == "days: 47\nhours: 0"
+    prose = b"<doc>Before <em>bold</em> after.</doc>"
+    assert extract_text("notes.xml", prose) == "Before\nbold\nafter."
+
+
+def test_csv_repeats_header_and_does_not_split_records(monkeypatch) -> None:
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "chunk_max_chars", 84)
+    data = 'Host;Days;Note\n' + ''.join(f'node-{i};{i};"multi\nline"\n' for i in range(10))
+    chunks = parse_document("list.csv", data.encode())
+    assert len(chunks) > 1
+    assert all(c.text.startswith("Host | Days | Note\n") and len(c.text) <= 84 for c in chunks)
+    assert sum(c.text.count("multi line") for c in chunks) == 10
+    log = "\n".join(f"entry{i};{i};value" for i in range(20))
+    assert sum(c.text.count("entry0 |") for c in parse_document("log.csv", log.encode())) == 1
+
+
+def test_docx_splits_long_tables_and_keeps_empty_columns(monkeypatch) -> None:
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "chunk_max_chars", 80)
+    rows = ""
+    for i in range(18):
+        header = "<w:trPr><w:tblHeader/></w:trPr>" if not i else ""
+        fields = ["Host", "Days", "Hours"] if not i else [f"node-{i}", "", str(i)]
+        cells = "".join(f"<w:tc><w:p><w:r><w:t>{v}</w:t></w:r></w:p></w:tc>" for v in fields)
+        rows += f"<w:tr>{header}{cells}</w:tr>"
+    archive = BytesIO()
+    with ZipFile(archive, "w") as docx:
+        docx.writestr(
+            "word/document.xml",
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            f"<w:body><w:tbl>{rows}</w:tbl></w:body></w:document>",
+        )
+    chunks = parse_document("limits.docx", archive.getvalue())
+    assert len(chunks) > 1
+    assert all(c.text.startswith("Host | Days | Hours\n") and len(c.text) <= 80 for c in chunks)
+    assert "node-17 |  | 17" in chunks[-1].text
+
+
 def test_split_into_chunks_keeps_content() -> None:
     source = "Paragraph one. " * 300
     chunks = split_into_chunks(source)

@@ -307,10 +307,38 @@ def test_ocr_process_has_timeout_no_shell_and_limited_threads(monkeypatch):
     chunks = parse_document("image.png", image_bytes())
     arguments, kwargs = captured[0]
     assert arguments[:3] == ["/usr/bin/tesseract", "stdin", "stdout"]
+    assert arguments[-2:] == ["--psm", "1"]
     assert kwargs["timeout"] <= settings.ocr_timeout_seconds
     assert not kwargs.get("shell")
     assert kwargs["env"]["OMP_THREAD_LIMIT"] == "2"
     assert chunks[0].metadata["extraction_methods"] == ["ocr"]
+
+
+@pytest.mark.parametrize("retry", ["improved", "lost", "timeout"])
+def test_ocr_restores_table_rows_only_when_supported(monkeypatch, retry):
+    monkeypatch.setattr(media_processing.shutil, "which", lambda _: "tesseract")
+    columns = "Name\nAster\nBeta\nDelta\nDays\n47\n26\n93\nID"
+    rows = "Name Days ID\nAster 47 261\nBeta 26 834\nDelta 93 317"
+    calls = []
+
+    def run(arguments, **kwargs):
+        calls.append((arguments[-1], kwargs["timeout"]))
+        if arguments[-1] == "1":
+            return SimpleNamespace(returncode=0, stdout=columns.encode())
+        if retry == "timeout":
+            raise subprocess.TimeoutExpired("tesseract", 1)
+        value = rows if retry == "improved" else rows.replace(" 47 ", " 49 ")
+        return SimpleNamespace(returncode=0, stdout=value.encode())
+
+    monkeypatch.setattr(media_processing.subprocess, "run", run)
+    budget = media_processing.MediaBudget()
+    with Image.new("RGB", (200, 200)) as page:
+        text, warnings = media_processing._ocr(page, budget)
+    assert [mode for mode, _ in calls] == ["1", "6"]
+    assert calls[1][1] <= calls[0][1] <= settings.ocr_timeout_seconds
+    assert budget.ocr_pages == 1
+    assert text == (rows if retry == "improved" else columns)
+    assert warnings == (["ocr_table_retry_failed"] if retry == "timeout" else [])
 
 
 def test_ocr_timeout_fails_without_invented_text(monkeypatch):

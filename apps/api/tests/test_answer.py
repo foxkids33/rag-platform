@@ -135,6 +135,57 @@ info@example.com
     assert clean_context_text(value) == "Полезный факт о системе."
 
 
+def test_context_preserves_standalone_numeric_cells_and_duplicate_values() -> None:
+    value = "Кедр\n\n47\n\n47\n\nТайга\n26\n0\n2026\n10 из 50"
+    assert clean_context_text(value) == value.removesuffix("\n10 из 50")
+
+
+def test_missing_sibling_fact_can_be_used_without_losing_leaf_or_budget():
+    leaf = "Архив хранит документы клиентов. " * 12
+    sibling = "Срок хранения договора составляет 47 дней с даты завершения обработки."
+    result = _result(text=leaf, rank=1, filename="policy.txt", page=None)
+    result.parent_text = f"{sibling}\n\n{leaf}"
+
+    def context():
+        return build_context(
+            "Какой срок хранения договора?", [result],
+            max_context_chars=1500, max_source_chars=960, max_sources=1,
+        )
+
+    expanded = context()
+    assert leaf.strip() in expanded.text and sibling in expanded.text
+    assert len(expanded.sources[0].excerpt) <= 960
+    assert expanded.char_count == len(expanded.text) <= 1500
+    result.filename = "policy.pdf"
+    result.page_start = result.page_end = 12
+    result.parent_page_start, result.parent_page_end = 11, 13
+    assert "стр. 11–13" in context().text
+    assert "parent_page_start" not in result.model_dump()
+    result.parent_text_truncated = True
+    assert sibling not in context().text
+    assert "стр. 12" in context().text
+    result.parent_text_truncated = False
+    result.parent_text = sibling + "\n\nДругой раздел"
+    assert sibling not in context().text
+
+
+def test_multiple_independent_questions_keep_distinct_evidence():
+    generic = [
+        _result(text=f"Раздел {n}. Описание процессов сдачи документов и политика хранения архива.",
+                rank=n, filename=f"archive{n}.txt")
+        for n in range(1, 5)
+    ]
+    first = _result(text="Срок хранения договора составляет 47 дней после подписания.",
+                    rank=5, filename="retention.txt")
+    second = _result(text="Отчётность проекта проверяет руководитель подразделения.", rank=6,
+                     filename="reports.txt")
+    context = build_context(
+        "Какой срок хранения договора и кто проверяет отчётность проекта?",
+        [*generic, first, second], max_context_chars=2000, max_source_chars=500, max_sources=4,
+    )
+    assert {"reports.txt", "retention.txt"} <= {source.filename for source in context.sources}
+
+
 def test_context_preserves_verbatim_commands_and_configuration() -> None:
     value = 'Проверка:\n\n```bash\ncurl -I https://example.test \\\n  --header "X:  two spaces"\n\n\n  value: true\n```'
     assert clean_context_text(value) == value
@@ -589,8 +640,142 @@ def test_non_stream_answer_exposes_model_abstention(monkeypatch) -> None:
     assert response.sources[0].selection_score == 0.74
     assert response.abstained is True
     assert response.abstention_reason == "model_reported_insufficient_context"
+    assert response.evidence_status == "insufficient"
     assert response.citation_valid is True
     assert persisted["abstained"] is True
+
+
+def test_grouped_citations_are_audited_and_literal_code_is_opaque():
+    prepared = _prepared_answer()
+    sources = answer_route._answer_sources(prepared.context.sources)
+    sources.append(sources[0].model_copy(update={"index": 2}))
+    code = "~~~python\nitems = [5, 6]\nprint(items[0])\n~~~"
+    resolved, audit, _ = answer_route._finish_generated(
+        f"Проверка [1, 2]. Массив \x60[7, 8]\x60.\n{code}", prepared, sources,
+    )
+    assert audit.valid and audit.cited_source_indices == [1, 2]
+    assert "[1] [2]" in resolved.text and code in resolved.text and "\x60[7, 8]\x60" in resolved.text
+    for text in ["[1] и [2, 99]", "[1; 1001]", code, "См. \x60items[1]\x60"]:
+        resolved, audit, _ = answer_route._finish_generated(text, prepared, sources)
+        assert not audit.valid and resolved.abstention_reason == "citation_validation_failed"
+
+
+def test_static_explanation_does_not_confirm_live_status():
+    prepared = replace(_prepared_answer(), question="Почему узлы не видны, они работают?")
+    answer, audit, _ = answer_route._finish_generated(
+        "Узлы скрыты фильтром [1].", prepared, answer_route._answer_sources(prepared.context.sources),
+    )
+    assert audit.valid and answer.text.endswith(answer_route.LIVE_STATE_NOTICE)
+
+
+async def test_recovery_replaces_sources_in_stream_json_and_persistence(monkeypatch):
+    base = _prepared_answer()
+    initial = replace(
+        base, search_response=base.search_response.model_copy(
+            update={"results": [_result(text="Первый фрагмент.", rank=1)]},
+        ),
+    )
+    workspace_id = uuid.uuid4()
+    payload = answer_route.AnswerRequest(question=initial.question)
+    principal = object()
+    retry_source = _result(
+        text="Второй фрагмент. Гарантия на оборудование составляет три года с даты покупки.",
+        rank=1, filename="warranty.pdf",
+    )
+    calls = []
+    saved = []
+
+    async def prepare(*args, **kwargs):
+        return initial
+
+    async def search(**kwargs):
+        assert kwargs["workspace_id"] == workspace_id and kwargs["principal"] is principal
+        assert kwargs["payload"].query == initial.retrieval_query
+        assert kwargs["payload"].mode == "semantic"
+        calls.append("search")
+        return initial.search_response.model_copy(update={"mode": "semantic", "results": [retry_source]})
+
+    async def chat(messages, **kwargs):
+        if messages == initial.messages:
+            return LLMOutput(ABSTAIN_MARKER, "model", "stop")
+        assert retry_source.text in messages[-1]["content"]
+        calls.append("chat")
+        return LLMOutput(f"{ANSWER_MARKER}\nТри года [1].", "model", "stop")
+
+    async def stream_chat(*args, **kwargs):
+        yield ABSTAIN_MARKER + " Диагностический текст первого отказа"
+        yield LLMStreamEnd(finish_reason="stop")
+
+    async def persist(db, prepared, output, sources, *args, **kwargs):
+        saved.append((prepared.search_response.mode, sources[0].filename, output.text))
+        return None, None
+
+    async def persist_stream(prepared, content, sources, **kwargs):
+        saved.append((prepared.search_response.mode, sources[0].filename, content))
+
+    monkeypatch.setattr(answer_route, "_prepare_answer", prepare)
+    monkeypatch.setattr(answer_route, "search", search)
+    monkeypatch.setattr(answer_route.llm, "chat", chat)
+    monkeypatch.setattr(answer_route.llm, "stream_chat", stream_chat)
+    monkeypatch.setattr(answer_route, "_persist_exchange", persist)
+    monkeypatch.setattr(answer_route, "_persist_stream_assistant", persist_stream)
+    response = await answer_route.answer(workspace_id, payload, None, principal)
+    assert response.retrieval_mode == "semantic" and response.sources[0].filename == "warranty.pdf"
+    assert response.cited_source_indices == [1] and not response.abstained
+    stream = await answer_route.answer_stream(workspace_id, payload, None, principal)
+    parts = [part async for part in stream.body_iterator]
+    events = [json.loads(part.split("data: ")[1]) for part in parts]
+    assert [p.splitlines()[0] for p in parts] == [
+        "event: metadata", "event: metadata", "event: token", "event: done",
+    ]
+    assert events[1]["sources"][0]["filename"] == "warranty.pdf"
+    assert events[2]["text"] == response.answer and events[3]["abstained"] is False
+    assert calls == ["search", "chat"] * 2
+    assert saved == [("semantic", "warranty.pdf", "Три года [1].")] * 2
+
+
+async def test_recovery_skips_invalid_outputs_and_never_weakens_scope(monkeypatch):
+    original = _prepared_answer()
+    base = replace(original, search_response=original.search_response.model_copy(
+        update={"results": [_result(text="context", rank=1)]},
+    ))
+    alternate = replace(_prepared_answer(), search_response=base.search_response.model_copy(
+        update={"mode": "semantic"},
+    ))
+    refused = LLMOutput(ABSTAIN_MARKER, "test", "stop")
+    attempts = []
+
+    async def check(candidate, answer, first=refused):
+        async def grounded(*args):
+            if isinstance(candidate, Exception):
+                raise candidate
+            return candidate
+
+        async def chat(*args, **kwargs):
+            attempts.append(answer)
+            if isinstance(answer, Exception):
+                raise answer
+            return LLMOutput(answer, "test", "stop")
+
+        monkeypatch.setattr(answer_route, "_prepare_grounded", grounded)
+        monkeypatch.setattr(answer_route.llm, "chat", chat)
+        result = await answer_route._validate_with_recovery(
+            uuid.uuid4(), answer_route.AnswerRequest(question=base.question), None,
+            base, answer_route._answer_sources(base.context.sources), first,
+        )
+        assert result.prepared is base and result.resolved.abstained
+
+    changed = alternate.search_response.model_copy(update={"knowledge_base_version_id": uuid.uuid4()})
+    await check(replace(alternate, search_response=changed), "KB changed [1]")
+    await check(replace(alternate, context=base.context), "Identical [1]")
+    await check(replace(alternate, abstained=True), "Insufficient [1]")
+    await check(TimeoutError(), "")
+    await check(alternate, "No [1]", LLMOutput("Invalid [99]", "test", "stop"))
+    assert not attempts
+    await check(alternate, ABSTAIN_MARKER)
+    await check(alternate, "Invalid [88]")
+    await check(alternate, answer_route.LLMError("unavailable"))
+    assert len(attempts) == 3
 
 
 def test_non_stream_answer_fails_closed_on_missing_citation(monkeypatch) -> None:

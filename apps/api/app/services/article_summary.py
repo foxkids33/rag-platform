@@ -1,6 +1,7 @@
 """Build document-level evidence for chat summaries of indexed workspace articles."""
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import uuid
@@ -172,7 +173,33 @@ def empty_context() -> BuiltContext:
     return BuiltContext("", [], 0, 0, "not_applicable", None, 0, 0, 0)
 
 
-def article_excerpt(text: str, budget: int) -> str:
+def _topic_position(text: str, question: str, sampled: str) -> int | None:
+    """Find a specific topic absent from the three overview passages."""
+    def key(word: str) -> str:
+        word = word.casefold().replace("ё", "е")
+        return word[:6] if re.fullmatch(r"[а-я]{7,}", word) else word
+
+    terms = {
+        key(word) for word in re.findall(r"\w+", question)
+        if len(word) >= 6 or (len(word) >= 2 and (word.isupper() or word.isdecimal()))
+    }
+    terms.difference_update(key(word) for word in re.findall(r"\w+", sampled))
+    if not terms:
+        return None
+    counts: Counter[str] = Counter()
+    first: dict[str, int] = {}
+    for match in re.finditer(r"\w+", text):
+        term = key(match[0])
+        if term in terms:
+            counts[term] += 1
+            first.setdefault(term, match.start())
+    if not first:
+        return None
+    # Prefer the rarest missing term. Ties follow document order.
+    return first[min(first, key=counts.__getitem__)]
+
+
+def article_excerpt(text: str, budget: int, question: str = "") -> str:
     if len(text) <= budget:
         return text
     # Supply text from across the document, including its conclusion. Never
@@ -180,8 +207,23 @@ def article_excerpt(text: str, budget: int) -> str:
     divider = "\n[…]\n"
     width = max(1, (budget - 2 * len(divider)) // 3)
     middle = (len(text) - width) // 2
-    pieces = [text[:width], text[middle:middle + width], text[-width:]]
-    return divider.join(piece.strip() for piece in pieces)
+    overview = divider.join(piece.strip() for piece in (
+        text[:width], text[middle:middle + width], text[-width:],
+    ))
+    if not question or budget < 1200:
+        return overview
+    position = _topic_position(text, question, overview)
+    if position is None:
+        return overview
+    # Reserve one window for the requested topic, keeping the overview and
+    # chronological order. The extra window never increases the input budget.
+    width = (budget - 3 * len(divider)) // 4
+    middle = (len(text) - width) // 2
+    left, right = (width, middle) if position < middle else (middle + width, len(text) - width)
+    start = max(left, min(position - width // 2, right - width))
+    windows = [(0, width), (middle, middle + width), (len(text) - width, len(text)),
+               (start, min(right, start + width))]
+    return divider.join(text[a:b].strip() for a, b in sorted(windows))
 
 
 async def summary_evidence(
@@ -231,7 +273,11 @@ async def summary_evidence(
     excerpts = {}
     # Reallocate unused room from short articles to longer ones.
     for i, d in enumerate(sorted(chosen, key=lambda doc: len(texts[doc.id]))):
-        excerpts[d.id] = article_excerpt(texts[d.id], remaining // (len(chosen) - i))
+        allowance = remaining // (len(chosen) - i)
+        if len(texts[d.id]) <= allowance:
+            excerpts[d.id] = texts[d.id]
+        else:
+            excerpts[d.id] = await asyncio.to_thread(article_excerpt, texts[d.id], allowance, question)
         remaining -= len(excerpts[d.id])
     sources, sections = [], []
     for i, doc in enumerate(chosen, 1):

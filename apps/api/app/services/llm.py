@@ -92,16 +92,16 @@ class LLMClient:
             response.raise_for_status()
             data = response.json()
         except (httpx.HTTPError, ValueError) as exc:
-            raise LLMError(f"LLM service is unavailable: {exc}") from exc
+            raise LLMError("Модель временно недоступна. Повторите запрос позже.") from exc
 
         try:
             choice = data["choices"][0]
             content = choice["message"]["content"]
         except (KeyError, IndexError, TypeError) as exc:
-            raise LLMError("LLM returned an unexpected response") from exc
+            raise LLMError("Не удалось прочитать ответ модели. Повторите запрос.") from exc
 
         if not isinstance(content, str) or not content.strip():
-            raise LLMError("LLM returned an empty answer")
+            raise LLMError("Модель вернула пустой ответ. Повторите запрос.")
 
         return LLMOutput(
             text=content.strip(),
@@ -130,11 +130,13 @@ class LLMClient:
                 json=payload,
             ) as response:
                 response.raise_for_status()
+                has_text = finished = False
                 async for line in response.aiter_lines():
                     if not line or not line.startswith("data:"):
                         continue
                     raw_data = line[5:].strip()
                     if raw_data == "[DONE]":
+                        finished = True
                         break
                     try:
                         event = json.loads(raw_data)
@@ -145,13 +147,19 @@ class LLMClient:
                         delta = (choice.get("delta") or {}).get("content")
                         finish_reason = choice.get("finish_reason")
                     except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
-                        raise LLMError("LLM returned an invalid stream event") from exc
+                        raise LLMError("Не удалось прочитать ответ модели. Повторите запрос.") from exc
                     if isinstance(delta, str) and delta:
+                        has_text = has_text or bool(delta.strip())
                         yield delta
-                    if isinstance(finish_reason, str):
+                    if isinstance(finish_reason, str) and finish_reason:
+                        finished = True
                         yield LLMStreamEnd(finish_reason)
+                if not finished:
+                    raise LLMError("Связь с моделью прервалась до конца ответа. Повторите запрос.")
+                if not has_text:
+                    raise LLMError("Модель вернула пустой ответ. Повторите запрос.")
         except httpx.HTTPError as exc:
-            raise LLMError(f"LLM service is unavailable: {exc}") from exc
+            raise LLMError("Модель временно недоступна. Повторите запрос позже.") from exc
 
     async def close(self) -> None:
         if self._client is not None:
